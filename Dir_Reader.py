@@ -229,7 +229,7 @@ def print_all_atributes(file_path):
 
 if __name__ == "__main__":
     # Test getting file data
-    print_all_atributes( 'C:/Users/owner/Downloads/04 Cindytalk - Interruptum [Editions Mego].mp3' )
+    print_all_atributes( 'C:/Users/owner/Downloads/Philip Jeck - Pax.mp3' )
     # test get_all_files_in_directory
  
     # root_dir = "C:/ffmpeg"
