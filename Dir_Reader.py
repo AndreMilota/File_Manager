@@ -1,96 +1,129 @@
-# this reads the directory infomation including file paramters 
-import ctypes
-from ctypes import wintypes  
-import subprocess
-import json
+# Dir_Reader.py
+# Windows-first file attribute and media metadata reader,
+# written to be portable later (no hard Windows assumptions leak out).
+
+from __future__ import annotations
 import os
+import json
+import ctypes
+from ctypes import wintypes
+from pathlib import Path
+import subprocess
+import shutil
+from datetime import datetime
 
- # Given a string containing a file name with its path repended to it
-    # return A dictionary containingall of the timestamp information about 
-    # the file includingwhen it was created last modified and last referenced
-def get_file_timestamps(file_path):
+# One place to control what we consider "media" for ffprobe.
+# Store extensions lowercased and WITHOUT the leading dot.
+MEDIA_EXTENSIONS = {
+    'mp3','mp4','wav','flac','mov','avi','mkv','webm','wmv','m4a','aac',
+    'aiff','aif','ogg','opus','m4v','ts','jpg','jpeg','png','gif','bmp','tiff','tif','webp'
+}
+
+# ---------- Timestamp helpers ----------
+
+def _fmt_utc(ts_seconds: float) -> str:
+    """Return ISO-like local time string for DB TEXT columns."""
+    # Keep behavior consistent with your current schema (strings, not integers).
+    # If you prefer UTC explicitly, replace fromtimestamp() with utcfromtimestamp().
+    return datetime.fromtimestamp(ts_seconds).strftime('%Y-%m-%d %H:%M:%S')
+
+def get_file_timestamps(file_path: str) -> dict | None:
     try:
-        # Get the file timestamps using os.path.getctime, os.path.getmtime, and os.path.getatime
-        import os
-        # read the time stamps as date time objects
-        data_created = os.path.getctime(file_path)
-        data_modified = os.path.getmtime(file_path)
-        data_accessed = os.path.getatime(file_path)
-
-        # Convert timestamps to a more readable format (optional)
-        from datetime import datetime
-        data_created = datetime.fromtimestamp(data_created).strftime('%Y-%m-%d %H:%M:%S')
-        data_modified = datetime.fromtimestamp(data_modified).strftime('%Y-%m-%d %H:%M:%S')
-        data_accessed = datetime.fromtimestamp(data_accessed).strftime('%Y-%m-%d %H:%M:%S')
-
-        timestamps = {
-            'data_created': data_created,
-            'data_modified': data_modified,
-            'data_accessed': data_accessed
+        st = os.stat(file_path)
+        return {
+            'data_created':  _fmt_utc(st.st_ctime),
+            'data_modified': _fmt_utc(st.st_mtime),
+            'data_accessed': _fmt_utc(st.st_atime),
         }
-        
-        return timestamps
     except Exception as e:
-        print(f"Error retrieving timestamps for {file_path}: {e}")
+        print(f"[WARN] timestamps failed for {file_path}: {e}")
         return None
 
-# Given a string containing a file name with its path repended to it
-# return A dictionary containing all of the file attributes including its size and read only status
-# As well as all of the other parameters that the Windows operating systemmay havestored awayfor that file
-def get_file_attributes(file_path):
+# ---------- Attributes (cross-platform with Windows extras) ----------
+
+def _windows_file_attrs(file_path: str) -> dict | None:
+    """Windows-only hidden/system flags using GetFileAttributesW."""
     try:
-        # Get the file attributes using os.stat
-        import os
-        stat_info = os.stat(file_path)
-        attributes = {
-            'size': stat_info.st_size,
-            'readonly': not bool(stat_info.st_mode & 0o222),  # Check if the file is writable
-            'hidden': file_path.startswith('.'),  # Check if the file is hidden (Unix-like systems)
-            'system': False,  # Placeholder for system attribute (not directly available in Python)
-            'archive': False  # Placeholder for archive attribute (not directly available in Python)
-        }
-        return attributes
-    except Exception as e:
-        print(f"Error retrieving attributes for {file_path}: {e}")
-        return None
+        GetFileAttributesW = ctypes.windll.kernel32.GetFileAttributesW
+        GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+        GetFileAttributesW.restype = wintypes.DWORD
 
-def get_size_on_disk(file_path):
-    GetCompressedFileSizeW = ctypes.windll.kernel32.GetCompressedFileSizeW
-    GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
-    GetCompressedFileSizeW.restype = wintypes.DWORD
-
-    high_word = wintypes.DWORD(0)
-    low_word = GetCompressedFileSizeW(file_path, ctypes.byref(high_word))
-
-    if low_word == 0xFFFFFFFF and ctypes.GetLastError() != 0:
-        raise ctypes.WinError()
-    
-    return (high_word.value << 32) + low_word
-
-def get_media_metadata(file_path):
-    try:
-        # Call ffprobe to get media metadata as JSON
-        result = subprocess.run(
-            [
-                'ffprobe',
-                '-v', 'quiet',
-                '-print_format', 'json',
-                '-show_format',
-                '-show_streams',
-                file_path
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            encoding='utf-8'
-        )
-
-        if result.returncode != 0:
-            print(f"ffprobe failed for {file_path}: {result.stderr}")
+        attrs = GetFileAttributesW(file_path)
+        if attrs == 0xFFFFFFFF:  # INVALID_FILE_ATTRIBUTES
             return None
 
-        metadata = json.loads(result.stdout)
+        FILE_ATTRIBUTE_READONLY = 0x0001
+        FILE_ATTRIBUTE_HIDDEN   = 0x0002
+        FILE_ATTRIBUTE_SYSTEM   = 0x0004
+        FILE_ATTRIBUTE_ARCHIVE  = 0x0020
 
-        # Initialize fields with default None
+        return {
+            'readonly': 1 if (attrs & FILE_ATTRIBUTE_READONLY) else 0,
+            'hidden':   1 if (attrs & FILE_ATTRIBUTE_HIDDEN)   else 0,
+            'system':   1 if (attrs & FILE_ATTRIBUTE_SYSTEM)   else 0,
+            'archive':  1 if (attrs & FILE_ATTRIBUTE_ARCHIVE)  else 0,
+        }
+    except Exception:
+        return None
+
+def get_file_attributes(file_path: str) -> dict | None:
+    """
+    Size and flags in a Windows-correct way, but still returns something sensible on other OSes.
+    """
+    try:
+        st = os.stat(file_path, follow_symlinks=False)
+        # Defaults that work everywhere.
+        out = {
+            'size': st.st_size,
+            'readonly': 0,  # may be overwritten by Windows attrs
+            'hidden': 1 if Path(file_path).name.startswith('.') else 0,
+            'system': 0,
+            'archive': 0
+        }
+        if os.name == 'nt':
+            wa = _windows_file_attrs(file_path)
+            if wa:
+                out.update(wa)
+        return out
+    except Exception as e:
+        print(f"[WARN] attributes failed for {file_path}: {e}")
+        return None
+
+# ---------- Size on disk (Windows only) ----------
+
+def get_size_on_disk(file_path: str) -> int | None:
+    if os.name != 'nt':
+        return None
+    try:
+        GetCompressedFileSizeW = ctypes.windll.kernel32.GetCompressedFileSizeW
+        GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        GetCompressedFileSizeW.restype = wintypes.DWORD
+        high = wintypes.DWORD(0)
+        low  = GetCompressedFileSizeW(file_path, ctypes.byref(high))
+        if low == 0xFFFFFFFF and ctypes.GetLastError() != 0:
+            raise ctypes.WinError()
+        return (high.value << 32) + low
+    except Exception as e:
+        print(f"[WARN] size_on_disk failed for {file_path}: {e}")
+        return None
+
+# ---------- Media metadata via ffprobe ----------
+
+def get_media_metadata(file_path: str) -> dict | None:
+    # Best effort: if ffprobe is not installed, just skip cleanly.
+    if not shutil.which('ffprobe'):
+        return None
+    try:
+        # Give ffprobe a short leash so a corrupt file doesn’t stall the scan forever.
+        result = subprocess.run(
+            ['ffprobe','-v','quiet','-print_format','json','-show_format','-show_streams', file_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', timeout=10
+        )
+        if result.returncode != 0:
+            # Don’t treat this as fatal; just skip metadata.
+            return None
+        md = json.loads(result.stdout)
+
         data = {
             'duration': None,
             'bitrate': None,
@@ -103,138 +136,124 @@ def get_media_metadata(file_path):
             'channels': None
         }
 
-        # Extract from 'format'
-        fmt = metadata.get('format', {})
-        if 'duration' in fmt:
-            try:
+        fmt = md.get('format', {})
+        # Some formats produce strings; guard the conversions.
+        try:
+            if 'duration' in fmt:
                 data['duration'] = float(fmt['duration'])
-            except ValueError:
-                pass
-        if 'bit_rate' in fmt:
-            try:
+        except Exception:
+            pass
+        try:
+            if 'bit_rate' in fmt:
                 data['bitrate'] = int(fmt['bit_rate'])
-            except ValueError:
-                pass
+        except Exception:
+            pass
         if 'format_name' in fmt:
             data['image_format'] = fmt['format_name']
 
-        # Extract from 'streams'
-        for stream in metadata.get('streams', []):
-            codec_type = stream.get('codec_type')
+        for stream in md.get('streams', []):
+            ctype = stream.get('codec_type')
+            if data['codec'] is None and stream.get('codec_name'):
+                data['codec'] = stream['codec_name']
 
-            # Use first codec name found
-            if data['codec'] is None:
-                data['codec'] = stream.get('codec_name')
-
-            # For video streams
-            if codec_type == 'video':
+            if ctype == 'video':
                 if stream.get('width'):
-                    data['resolution_width'] = stream.get('width')
+                    data['resolution_width'] = stream['width']
                 if stream.get('height'):
-                    data['resolution_height'] = stream.get('height')
-                # framerate (e.g. "30000/1001")
-                r_frame_rate = stream.get('r_frame_rate')
-                if r_frame_rate and r_frame_rate != '0/0':
+                    data['resolution_height'] = stream['height']
+                r = stream.get('r_frame_rate')
+                if r and r != '0/0':
                     try:
-                        num, den = map(float, r_frame_rate.split('/'))
-                        data['framerate'] = num / den if den else None
+                        num, den = r.split('/')
+                        den_f = float(den)
+                        data['framerate'] = float(num) / den_f if den_f else None
                     except Exception:
                         pass
 
-            # For audio streams
-            elif codec_type == 'audio':
-                if stream.get('sample_rate'):
-                    try:
+            elif ctype == 'audio':
+                try:
+                    if stream.get('sample_rate'):
                         data['sample_rate'] = int(stream['sample_rate'])
-                    except ValueError:
-                        pass
-                if stream.get('channels'):
-                    try:
+                except Exception:
+                    pass
+                try:
+                    if stream.get('channels'):
                         data['channels'] = int(stream['channels'])
-                    except ValueError:
-                        pass
+                except Exception:
+                    pass
 
         return data
-
+    except subprocess.TimeoutExpired:
+        print(f"[WARN] ffprobe timed out for {file_path}")
+        return None
     except Exception as e:
-        print(f"Error reading media metadata from {file_path}: {e}")
+        print(f"[WARN] ffprobe failed for {file_path}: {e}")
         return None
 
-# Define a set of known media extensions
-MEDIA_EXTENSIONS = {'.mp3', '.mp4', '.wav', '.flac', '.mov', '.avi', '.mkv', '.webm', '.wmv', '.m4a', '.aac'}
+# ---------- Directory walkers ----------
 
-def get_all_file_data(file_path):
-    # Extract file attributes
-    time_stamps = get_file_timestamps(file_path) or {}
+def get_subdirectories(root_dir: str) -> list[str]:
+    out = []
+    for dirpath, dirnames, _ in os.walk(root_dir, followlinks=False):
+        for d in dirnames:
+            out.append(os.path.join(dirpath, d))
+    return out
 
-    path = file_path.replace('\\', '/')
-    extension = path.split('/')[-1].split('.')[-1]
-    file_name = path.split('/')[-1].split('.')[0]   
-    path = '/'.join(path.split('/')[:-1])
+def get_all_files_in_directory(root_dir: str) -> list[str]:
+    out = []
+    for dirpath, _, filenames in os.walk(root_dir, followlinks=False):
+        for fn in filenames:
+            out.append(os.path.join(dirpath, fn))
+    return out
 
+# ---------- One-stop record builder ----------
+
+def get_all_file_data(file_path: str) -> dict:
+    """
+    Return a dictionary of identifiers, timestamps, attributes,
+    optional Windows size_on_disk, and optional media metadata.
+    """
+    # Path parsing (Windows-safe, future-portable)
+    p = Path(file_path)
+    # Normalize extension once (lowercase, no dot) and derive safe name.
+    extension = p.suffix.lower().lstrip('.')          # 'wav'
+    name = p.stem                                     # 'song.v2.final'
+    dir_path = str(p.parent).replace('\\', '/')
+
+    # Build identifier section. Keep "full_path" for backward compatibility today,
+    # but expose the clearer name "dir_path" going forward.
     identifier = {
-        'name': file_name,
+        'name': name,
         'extension': extension,
-        'full_path': path
+        'dir_path': dir_path,
+        'full_path': dir_path,   # legacy: your DB currently expects 'full_path' to mean directory
     }
 
-    file_attributes = get_file_attributes(file_path) or {}
+    # Cheap attributes and timestamps
+    attrs = get_file_attributes(file_path) or {}
+    tsts  = get_file_timestamps(file_path) or {}
 
-    # Only attempt to get media metadata for valid media files
-    if extension in ['mp3', 'mp4', 'avi', 'jpg', 'png', 'gif']:  # add more media types as necessary
-        multimedia_attributes = get_media_metadata(file_path) or {}
-    else:
-        multimedia_attributes = {}
+    # Windows-only size on disk (cleanly None elsewhere)
+    sz_disk = get_size_on_disk(file_path)
+    if sz_disk is not None:
+        attrs['size_on_disk'] = sz_disk
 
-    # get the size on disk
-    size_on_disk = get_size_on_disk(file_path) if os.path.isfile(file_path) else None
-    if size_on_disk is not None:
-        file_attributes['size_on_disk'] = size_on_disk
+    # Media metadata only if the normalized extension is in our shared set
+    media = get_media_metadata(file_path) if extension in MEDIA_EXTENSIONS else {}
 
-    all_attributes = {**identifier, **file_attributes, **multimedia_attributes, **time_stamps}
+    # Merge sections (later keys override earlier keys if there’s a collision)
+    out = {}
+    out.update(identifier)
+    out.update(attrs)
+    out.update(media or {})
+    out.update(tsts)
 
-    return all_attributes
+    return out
 
-def get_subdirectories(root_dir):
-    subdirs = []
-    for dirpath, dirnames, _ in os.walk(root_dir, followlinks=False):
-        for dirname in dirnames:
-            full_path = os.path.join(dirpath, dirname)
-            subdirs.append(full_path)
-    return subdirs
-
-def get_all_files_in_directory(root_dir):
-    """ get all the full paths of the files in the directory tree """
-    all_files = []
-    for dirpath, _, filenames in os.walk(root_dir, followlinks=False):
-        for filename in filenames:
-            full_path = os.path.join(dirpath, filename)
-            all_files.append(full_path)
-    return all_files
-
-def test_get_media_metadata():
-    # Test the function with a sample file path
-    file_path = 'C:/Users/owner/Downloads/04 Cindytalk - Interruptum [Editions Mego].mp3'  # Replace with an actual file path
-    file_data = get_media_metadata(file_path)
-    print(f"File data for {file_path}:")
-    print(file_data)
-
-def print_all_atributes(file_path):
-    # Test the function with a sample file path
-    file_data = get_all_file_data(file_path)
-    i = 1
-    for key, value in file_data.items():
-        print(f"{i}: {key}: {value}")
-        i += 1
+# ---------- Local test ----------
 
 if __name__ == "__main__":
-    # Test getting file data
-    print_all_atributes( 'C:/Users/owner/Downloads/Philip Jeck - Pax.mp3' )
-    # test get_all_files_in_directory
- 
-    # root_dir = "C:/ffmpeg"
-    # subdirs = get_all_files_in_directory(root_dir)
-    # print("files:")
-    # for subdir in subdirs:
-    #     print(subdir)
-    # print("Total files:", len(subdirs))
+    sample = __file__  # replace with a media file to exercise ffprobe
+    info = get_all_file_data(sample)
+    for i, (k, v) in enumerate(info.items(), start=1):
+        print(f"{i:02d}. {k}: {v}")
