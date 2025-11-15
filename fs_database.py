@@ -3,16 +3,66 @@ fs_database.py
 
 SQLite wrapper for the Agentic File Manager.
 
-Responsibilities:
-- Create and maintain the "volumes" and "files" tables.
-- Provide convenient methods to upsert volumes and file records.
-- Handle tracking fields (first_seen_ts, last_seen_ts, is_missing, file_fingerprint).
+Schema overview
+---------------
 
-This module does NOT talk to the filesystem directly.
-A separate module should:
-    - use fs_reader.iter_full_records(...)
-    - call FSDatabase.upsert_volume(...)
-    - call FSDatabase.upsert_file_record(...)
+volumes:
+    - One row per physical/logical disk / volume.
+
+directories:
+    - One row per directory (path) on a given volume.
+    - Tracks scan times and directory fingerprint.
+
+files:
+    - One row per file.
+    - Linked to a directory via directory_id.
+    - Tracks file metadata, media info, tags, and scan presence.
+
+Presence state semantics
+------------------------
+
+files.presence_state:
+    0 = PRESENT
+        - File has been seen in the most recent *completed* scan of its
+          directory, or in an ongoing scan that has not yet been marked
+          interrupted.
+
+    1 = PENDING_SCAN
+        - At the start of a directory scan, existing files for that
+          directory are set to PENDING_SCAN. As individual files are
+          encountered during the scan, they move to PRESENT.
+        - If the scan completes successfully, any remaining PENDING_SCAN
+          files are set to MISSING.
+        - If the scan is interrupted, PENDING_SCAN is preserved (neither
+          PRESENT nor definitely MISSING).
+
+    2 = MISSING
+        - File was not seen in the most recent *completed* scan of
+          its directory.
+
+Scanning pattern (directory level)
+----------------------------------
+
+    begin_directory_scan(directory_id):
+        - directories.last_scan_started_ts = now
+        - directories.last_scan_status = 'running'
+        - files.presence_state = 1 (PENDING_SCAN) for that directory
+
+    upsert_file_record(directory_id, record):
+        - INSERT or UPDATE the file row
+        - presence_state = 0 (PRESENT)
+        - last_seen_ts = now
+
+    end_directory_scan(directory_id, completed=True):
+        if completed:
+            - set presence_state = 2 (MISSING)
+              where presence_state = 1 (PENDING_SCAN)
+            - directories.last_scan_completed_ts = now
+            - directories.last_scan_status = 'ok'
+        else:
+            - directories.last_scan_completed_ts = now
+            - directories.last_scan_status = 'interrupted'
+            - PENDING_SCAN rows remain as-is
 """
 
 from __future__ import annotations
@@ -20,7 +70,12 @@ from __future__ import annotations
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Iterable
+
+
+# --------------------------------------------------------------------------- #
+# Fingerprint helper (kept here so DB layer can compute it if needed)
+# --------------------------------------------------------------------------- #
 
 
 def compute_fast_fingerprint(size_bytes: int, mtime_ns: int) -> str:
@@ -32,15 +87,24 @@ def compute_fast_fingerprint(size_bytes: int, mtime_ns: int) -> str:
     return f"{size_bytes}:{mtime_ns}"
 
 
+# --------------------------------------------------------------------------- #
+# Main wrapper
+# --------------------------------------------------------------------------- #
+
+
 class FSDatabase:
     """
     Thin convenience wrapper around a SQLite database that stores:
 
-        - volumes: physical/logical disks
-        - files:    files found on those volumes
+        - volumes:     physical/logical disks
+        - directories: directories on those volumes
+        - files:       files in those directories
 
-    File records are fed in from fs_reader.collect_full_record() and related
-    functions in a higher-level module.
+    Callers are expected to:
+
+        - Use fs_reader / OS helpers to discover volumes, directories,
+          and file metadata.
+        - Feed those into the methods provided here.
     """
 
     def __init__(self, db_path: str | Path):
@@ -76,7 +140,6 @@ class FSDatabase:
     def _create_schema(self) -> None:
         cur = self._conn.cursor()
 
-        # Volumes table: one row per disk/volume.
         cur.executescript(
             """
             CREATE TABLE IF NOT EXISTS volumes (
@@ -92,12 +155,29 @@ class FSDatabase:
                 notes          TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS directories (
+                id                     INTEGER PRIMARY KEY,
+                volume_id              INTEGER NOT NULL,
+                dir_path               TEXT NOT NULL,      -- normalized directory path
+
+                dir_fingerprint        TEXT,               -- from fs_reader.directory_fingerprint
+
+                first_seen_ts          REAL,
+                last_seen_ts           REAL,
+                last_scan_started_ts   REAL,
+                last_scan_completed_ts REAL,
+                last_scan_status       TEXT,               -- 'ok', 'interrupted', 'running', or NULL
+
+                FOREIGN KEY (volume_id) REFERENCES volumes(id) ON DELETE CASCADE,
+
+                UNIQUE (volume_id, dir_path)
+            );
+
             CREATE TABLE IF NOT EXISTS files (
                 id                INTEGER PRIMARY KEY,
 
-                volume_id         INTEGER NOT NULL,
+                directory_id      INTEGER NOT NULL,
 
-                dir_path          TEXT NOT NULL,      -- directory only
                 name              TEXT NOT NULL,      -- filename stem
                 extension         TEXT NOT NULL,      -- lowercase, no dot
 
@@ -133,19 +213,27 @@ class FSDatabase:
                 file_fingerprint  TEXT,
                 first_seen_ts     REAL,
                 last_seen_ts      REAL,
-                is_missing        INTEGER NOT NULL DEFAULT 0,
 
-                FOREIGN KEY (volume_id) REFERENCES volumes(id) ON DELETE CASCADE,
+                -- presence_state:
+                --   0 = PRESENT
+                --   1 = PENDING_SCAN
+                --   2 = MISSING
+                presence_state    INTEGER NOT NULL DEFAULT 0,
 
-                -- One logical file per (volume, dir, name, ext)
-                UNIQUE (volume_id, dir_path, name, extension)
+                FOREIGN KEY (directory_id) REFERENCES directories(id) ON DELETE CASCADE,
+
+                -- One logical file per (directory, name, ext)
+                UNIQUE (directory_id, name, extension)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_files_volume_dir
-                ON files (volume_id, dir_path);
+            CREATE INDEX IF NOT EXISTS idx_directories_volume
+                ON directories (volume_id);
 
-            CREATE INDEX IF NOT EXISTS idx_files_missing
-                ON files (volume_id, is_missing);
+            CREATE INDEX IF NOT EXISTS idx_files_directory
+                ON files (directory_id);
+
+            CREATE INDEX IF NOT EXISTS idx_files_presence
+                ON files (presence_state);
             """
         )
 
@@ -205,7 +293,6 @@ class FSDatabase:
         )
         self._conn.commit()
 
-        # Fetch the id (either newly inserted or existing).
         cur.execute("SELECT id FROM volumes WHERE volume_key = ?", (volume_key,))
         row = cur.fetchone()
         if row is None:
@@ -219,32 +306,152 @@ class FSDatabase:
         return int(row["id"]) if row else None
 
     # ------------------------------------------------------------------ #
-    # File helpers
+    # Directory helpers
     # ------------------------------------------------------------------ #
 
-    def begin_volume_scan(self, volume_id: int) -> None:
+    def upsert_directory(
+        self,
+        *,
+        volume_id: int,
+        dir_path: str,
+        dir_fingerprint: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> int:
         """
-        Mark all files for this volume as 'missing' at the start of a scan.
+        Insert or update a directory row.
 
-        As you see real files and call upsert_file_record(...), those rows
-        will be flipped back to is_missing = 0 and last_seen_ts updated.
+        volume_id:      foreign key to volumes.id
+        dir_path:       normalized directory path
+        dir_fingerprint:(optional) fast fingerprint of directory contents
 
-        This gives you a simple presence model:
-            - is_missing=0: confirmed present in the most recent scan.
-            - is_missing=1: not seen in the most recent scan
-                            (deleted, moved, or volume not fully scanned).
+        Returns: directory_id (INTEGER PRIMARY KEY).
         """
+        if now_ts is None:
+            now_ts = time.time()
+
         cur = self._conn.cursor()
         cur.execute(
-            "UPDATE files SET is_missing = 1 WHERE volume_id = ?",
-            (volume_id,),
+            """
+            INSERT INTO directories (
+                volume_id, dir_path, dir_fingerprint,
+                first_seen_ts, last_seen_ts
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(volume_id, dir_path) DO UPDATE SET
+                dir_fingerprint = COALESCE(excluded.dir_fingerprint, directories.dir_fingerprint),
+                last_seen_ts    = excluded.last_seen_ts;
+            """,
+            (
+                volume_id,
+                dir_path,
+                dir_fingerprint,
+                now_ts,
+                now_ts,
+            ),
         )
         self._conn.commit()
+
+        cur.execute(
+            "SELECT id FROM directories WHERE volume_id = ? AND dir_path = ?",
+            (volume_id, dir_path),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("upsert_directory: failed to retrieve directory id")
+        return int(row["id"])
+
+    def begin_directory_scan(
+        self,
+        directory_id: int,
+        now_ts: Optional[float] = None,
+    ) -> None:
+        """
+        Mark the beginning of a scan for a given directory.
+
+        - directories.last_scan_started_ts = now
+        - directories.last_scan_status     = 'running'
+        - files.presence_state             = 1 (PENDING_SCAN) for that directory
+        """
+        if now_ts is None:
+            now_ts = time.time()
+
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            UPDATE directories
+            SET last_scan_started_ts = ?,
+                last_scan_status      = 'running'
+            WHERE id = ?;
+            """,
+            (now_ts, directory_id),
+        )
+        cur.execute(
+            """
+            UPDATE files
+            SET presence_state = 1  -- PENDING_SCAN
+            WHERE directory_id = ?;
+            """,
+            (directory_id,),
+        )
+        self._conn.commit()
+
+    def end_directory_scan(
+        self,
+        directory_id: int,
+        *,
+        completed: bool = True,
+        now_ts: Optional[float] = None,
+    ) -> None:
+        """
+        Mark the end of a directory scan.
+
+        If completed=True:
+            - Any files still in PENDING_SCAN (1) become MISSING (2).
+            - directories.last_scan_status = 'ok'.
+
+        If completed=False:
+            - PENDING_SCAN rows are left as-is (neither present nor
+              definitely missing).
+            - directories.last_scan_status = 'interrupted'.
+        """
+        if now_ts is None:
+            now_ts = time.time()
+
+        cur = self._conn.cursor()
+
+        if completed:
+            cur.execute(
+                """
+                UPDATE files
+                SET presence_state = 2  -- MISSING
+                WHERE directory_id = ?
+                  AND presence_state = 1;  -- PENDING_SCAN
+                """,
+                (directory_id,),
+            )
+            status = "ok"
+        else:
+            status = "interrupted"
+
+        cur.execute(
+            """
+            UPDATE directories
+            SET last_scan_completed_ts = ?,
+                last_scan_status       = ?
+            WHERE id = ?;
+            """,
+            (now_ts, status, directory_id),
+        )
+
+        self._conn.commit()
+
+    # ------------------------------------------------------------------ #
+    # File helpers
+    # ------------------------------------------------------------------ #
 
     def upsert_file_record(
         self,
         *,
-        volume_id: int,
+        directory_id: int,
         record: Dict[str, Any],
         now_ts: Optional[float] = None,
     ) -> None:
@@ -264,13 +471,17 @@ class FSDatabase:
                               tag_album_artist, tag_track, tag_date
 
         Any missing optional keys are stored as NULL.
+
+        NOTE: dir_path in the record is *not* stored in the files table,
+              because directory_id already encodes it via the directories table.
+              It is accepted for consistency with fs_reader outputs and can
+              be used for sanity checks if you like.
         """
         if now_ts is None:
             now_ts = time.time()
 
         # Required fields (raise clearly if they are missing).
         try:
-            dir_path = record["dir_path"]
             name = record["name"]
             extension = record["extension"]
             size_bytes = int(record["size_bytes"])
@@ -310,17 +521,17 @@ class FSDatabase:
         cur.execute(
             """
             INSERT INTO files (
-                volume_id,
-                dir_path, name, extension,
+                directory_id,
+                name, extension,
                 size_bytes, size_on_disk,
                 mtime_ns, ctime_ns,
                 readonly, hidden, system, archive, is_symlink,
                 duration, bitrate, codec, framerate, image_format,
                 resolution_width, resolution_height, sample_rate, channels,
                 tag_title, tag_artist, tag_album, tag_album_artist, tag_track, tag_date,
-                file_fingerprint, first_seen_ts, last_seen_ts, is_missing
+                file_fingerprint, first_seen_ts, last_seen_ts, presence_state
             ) VALUES (
-                ?, ?, ?, ?,
+                ?, ?, ?,
                 ?, ?,
                 ?, ?,
                 ?, ?, ?, ?, ?,
@@ -329,7 +540,7 @@ class FSDatabase:
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, 0
             )
-            ON CONFLICT(volume_id, dir_path, name, extension) DO UPDATE SET
+            ON CONFLICT(directory_id, name, extension) DO UPDATE SET
                 size_bytes        = excluded.size_bytes,
                 size_on_disk      = excluded.size_on_disk,
                 mtime_ns          = excluded.mtime_ns,
@@ -355,12 +566,13 @@ class FSDatabase:
                 tag_track         = excluded.tag_track,
                 tag_date          = excluded.tag_date,
                 file_fingerprint  = excluded.file_fingerprint,
+                -- Preserve original first_seen_ts if present
+                first_seen_ts     = COALESCE(files.first_seen_ts, excluded.first_seen_ts),
                 last_seen_ts      = excluded.last_seen_ts,
-                is_missing        = 0;
+                presence_state    = 0;  -- PRESENT
             """,
             (
-                volume_id,
-                dir_path,
+                directory_id,
                 name,
                 extension,
                 size_bytes,
@@ -398,36 +610,27 @@ class FSDatabase:
     # Convenience query helpers (lightweight; extend as needed)
     # ------------------------------------------------------------------ #
 
-    def iter_volumes(self):
+    def iter_volumes(self) -> Iterable[sqlite3.Row]:
         cur = self._conn.cursor()
         cur.execute("SELECT * FROM volumes ORDER BY id")
-        for row in cur:
-            yield row
+        yield from cur
 
-    def iter_files_for_volume(self, volume_id: int, dir_prefix: Optional[str] = None):
-        """
-        Iterate files on a given volume. If dir_prefix is provided, only
-        return rows whose dir_path starts with that prefix.
-        """
+    def iter_directories_for_volume(self, volume_id: int) -> Iterable[sqlite3.Row]:
         cur = self._conn.cursor()
-        if dir_prefix:
-            like = dir_prefix.rstrip("/") + "/%"
-            cur.execute(
-                """
-                SELECT * FROM files
-                WHERE volume_id = ? AND dir_path LIKE ?
-                ORDER BY dir_path, name
-                """,
-                (volume_id, like),
-            )
-        else:
-            cur.execute(
-                """
-                SELECT * FROM files
-                WHERE volume_id = ?
-                ORDER BY dir_path, name
-                """,
-                (volume_id,),
-            )
-        for row in cur:
-            yield row
+        cur.execute(
+            "SELECT * FROM directories WHERE volume_id = ? ORDER BY dir_path",
+            (volume_id,),
+        )
+        yield from cur
+
+    def iter_files_for_directory(self, directory_id: int) -> Iterable[sqlite3.Row]:
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            SELECT * FROM files
+            WHERE directory_id = ?
+            ORDER BY name, extension
+            """,
+            (directory_id,),
+        )
+        yield from cur
